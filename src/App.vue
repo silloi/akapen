@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, ref, watch } from "vue";
+import { defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Akapen, Mark, Turn } from "../shared/types.ts";
 import KanpeView from "./components/KanpeView.vue";
 import LiveKanpe from "./components/LiveKanpe.vue";
@@ -8,11 +8,13 @@ import Review from "./components/Review.vue";
 import SceneList from "./components/SceneList.vue";
 import { api, type Health, type SceneWithCando } from "./lib/api.ts";
 import { SAMPLE_AKAPEN, SAMPLE_SCENE_ID, SAMPLE_TURNS } from "./lib/sample.ts";
-import { lang, setLang, t, UI_LANGS, type UiLang } from "./lib/i18n.ts";
+import { lang, sceneTr, setLang, t, UI_LANGS, type UiLang } from "./lib/i18n.ts";
+import { parseRoute, routePath, type Route } from "./lib/route.ts";
 import { loadShared, type SharedKanpe } from "./lib/share.ts";
 import type { PartnerStyle } from "../shared/prompts.ts";
 
 type View = "scenes" | "practice" | "review" | "kanpe" | "live" | "gold";
+type Fix = Pick<Mark, "quote" | "next">;
 
 /** 評価の正解を確かめる道具（作り手用、/dev/gold）。その URL を開いたときだけ読み込む */
 const GoldReview = defineAsyncComponent(() => import("./dev/GoldReview.vue"));
@@ -25,7 +27,7 @@ const health = ref<Health>({ claude: false, stt: false, tts: false });
 const scene = ref<SceneWithCando | null>(null);
 const turns = ref<Turn[]>([]);
 const akapen = ref<Akapen | null>(null);
-const fixes = ref<Pick<Mark, "quote" | "next">[]>([]);
+const fixes = ref<Fix[]>([]);
 const isSample = ref(false);
 /** 前回の赤ペン（もう一度練習するとき） */
 const previous = ref<Mark[]>([]);
@@ -55,17 +57,130 @@ const loadError = ref("");
 /** QR から開いた本番用のカンペ */
 const shared = ref<SharedKanpe | null>(null);
 
+// ---- 画面とパス（lib/route.ts）。ブラウザの「戻る」「進む」で画面を行き来する ----
+
+/** 履歴の1件に持たせるもの: 何回目の練習の画面か、どの画面から来たか */
+type HistState = { attempt?: number; from?: View } | null;
+/** 練習1回ぶんの会話と赤ペン。「戻る」で前の赤ペンに戻れるように、ページを開いている間は持っておく */
+type Run = { turns: Turn[]; style: PartnerStyle; akapen: Akapen | null; fixes: Fix[] };
+const runs = new Map<string, Run>();
+/** 何回目の練習が、どの赤ペンを持って始まったか */
+const previousOf = new Map<string, Mark[]>();
+const runKey = (sceneId: string, n: number) => `${sceneId}#${n}`;
+/** 一覧をどこまで送っていたか（一覧に戻ったときに、同じ所から見せる） */
+let listScroll = 0;
+
+/** 一覧を、離れたときの位置に戻す。一覧の高さが決まるまで数フレームかかるので、届くまで少しだけ繰り返す */
+function restoreListScroll() {
+  const target = listScroll;
+  let tries = 0;
+  const step = () => {
+    if (view.value !== "scenes") return;
+    window.scrollTo({ top: target });
+    if (Math.abs(window.scrollY - target) > 2 && ++tries < 40) requestAnimationFrame(step);
+  };
+  step();
+}
+
+function push(r: Route, from: View) {
+  const path = routePath(r);
+  const state: HistState = { attempt: attempt.value, from };
+  if (location.pathname === path) history.replaceState(state, "", path);
+  else history.pushState(state, "", path);
+}
+
+/** 見本の赤ペンを画面に出す（履歴は変えない） */
+function openSample() {
+  scene.value = scenes.value.find((s) => s.id === SAMPLE_SCENE_ID) ?? null;
+  turns.value = SAMPLE_TURNS;
+  akapen.value = SAMPLE_AKAPEN;
+  fixes.value = [];
+  isSample.value = true;
+  attempt.value = 1;
+  previous.value = [];
+  view.value = "review";
+}
+
+/** 場面の n 回目の練習を、初めから出す（履歴は変えない） */
+function openPractice(s: SceneWithCando, n: number) {
+  scene.value = s;
+  turns.value = [];
+  akapen.value = null;
+  prefetched.value = null;
+  fixes.value = [];
+  isSample.value = false;
+  attempt.value = n;
+  previous.value = previousOf.get(runKey(s.id, n)) ?? [];
+  view.value = "practice";
+}
+
+/** パスに合わせて画面を出す（「戻る」「進む」と、URL を直接開いたとき） */
+async function show(r: Route, state: HistState) {
+  if (r.name === "live" || r.name === "gold") {
+    // QR のカンペと作り手用の道具は、開き直して読み込む
+    location.reload();
+    return;
+  }
+  if (r.name === "scenes" || r.name === "unknown") {
+    if (r.name === "unknown") history.replaceState(null, "", "/");
+    shared.value = null;
+    view.value = "scenes";
+    await nextTick();
+    restoreListScroll();
+    return;
+  }
+  if (r.name === "sample" || r.name === "sample-kanpe") {
+    if (!isSample.value) openSample();
+    view.value = scene.value && r.name === "sample-kanpe" ? "kanpe" : "review";
+    return;
+  }
+  const sceneId = r.sceneId;
+  const s = scenes.value.find((x) => x.id === sceneId);
+  if (!s) {
+    history.replaceState(null, "", "/");
+    view.value = "scenes";
+    return;
+  }
+  const n = state?.attempt ?? 1;
+  const run = runs.get(runKey(s.id, n));
+  if (r.name === "practice" || !run) {
+    // 赤ペン・カンペのパスでも、会話が残っていなければ（開き直したとき）予行演習から
+    if (r.name !== "practice") {
+      history.replaceState({ attempt: 1 }, "", routePath({ name: "practice", sceneId: s.id }));
+    }
+    openPractice(s, r.name === "practice" ? n : 1);
+    return;
+  }
+  scene.value = s;
+  isSample.value = false;
+  attempt.value = n;
+  previous.value = previousOf.get(runKey(s.id, n)) ?? [];
+  turns.value = run.turns;
+  style.value = run.style;
+  akapen.value = run.akapen;
+  fixes.value = run.fixes;
+  view.value = r.name;
+}
+
+function onPopState(e: PopStateEvent) {
+  void show(parseRoute(location.pathname), e.state as HistState);
+}
+
 onMounted(async () => {
-  if (location.pathname.startsWith("/dev/gold")) {
+  const first = parseRoute(location.pathname);
+  if (first.name === "gold") {
     view.value = "gold";
     return;
   }
+  // 画面の位置はこちらで決める（一覧は元の位置、ほかは上から）
+  history.scrollRestoration = "manual";
+  window.addEventListener("popstate", onPopState);
   shared.value = await loadShared();
   if (shared.value) {
     view.value = "live";
     return;
   }
-  if (location.pathname.startsWith("/k/")) {
+  if (first.name === "live") {
     loadError.value = t("kanpe.gone");
     history.replaceState(null, "", "/");
   }
@@ -74,39 +189,50 @@ onMounted(async () => {
   } catch (e) {
     loadError.value = (e as Error).message;
   }
+  // 場面や見本のパスを直接開いたとき
+  const r = parseRoute(location.pathname);
+  if (r.name !== "scenes") await show(r, history.state as HistState);
+});
+onBeforeUnmount(() => window.removeEventListener("popstate", onPopState));
+
+// タブと履歴に、どの場面のどの画面かを出す
+const BASE_TITLE = document.title;
+watch([view, scene, isSample, lang], () => {
+  const app = t("app.name");
+  const step = { practice: "step.practice", review: "step.review", kanpe: "step.kanpe" } as const;
+  if (view.value === "scenes") {
+    document.title = lang.value === "ja" ? BASE_TITLE : app;
+  } else if (scene.value && view.value in step) {
+    const name = sceneTr(scene.value.id)?.title || scene.value.title;
+    document.title = `${name} · ${t(step[view.value as keyof typeof step])} — ${app}`;
+  } else {
+    document.title = app;
+  }
 });
 
 function choose(s: SceneWithCando) {
-  scene.value = s;
-  turns.value = [];
-  akapen.value = null;
-  prefetched.value = null;
-  fixes.value = [];
-  isSample.value = false;
-  previous.value = [];
-  attempt.value = 1;
-  view.value = "practice";
+  listScroll = window.scrollY;
+  runs.delete(runKey(s.id, 1));
+  previousOf.delete(runKey(s.id, 1));
+  openPractice(s, 1);
+  push({ name: "practice", sceneId: s.id }, "scenes");
 }
 
 /** 赤ペンを見た後、同じ場面をもう一度練習する。前回の赤ペンを持って行く */
 function retry() {
-  previous.value = akapen.value?.marks ?? [];
-  attempt.value += 1;
-  turns.value = [];
-  akapen.value = null;
-  prefetched.value = null;
-  fixes.value = [];
-  isSample.value = false;
-  view.value = "practice";
+  if (!scene.value) return;
+  const n = attempt.value + 1;
+  const key = runKey(scene.value.id, n);
+  runs.delete(key);
+  previousOf.set(key, akapen.value?.marks ?? []);
+  openPractice(scene.value, n);
+  push({ name: "practice", sceneId: scene.value.id }, "review");
 }
 
 function showSample() {
-  scene.value = scenes.value.find((s) => s.id === SAMPLE_SCENE_ID) ?? null;
-  turns.value = SAMPLE_TURNS;
-  akapen.value = SAMPLE_AKAPEN;
-  fixes.value = [];
-  isSample.value = true;
-  view.value = "review";
+  listScroll = window.scrollY;
+  openSample();
+  push({ name: "sample" }, "scenes");
 }
 
 function finishPractice(t: Turn[], s: PartnerStyle) {
@@ -115,15 +241,50 @@ function finishPractice(t: Turn[], s: PartnerStyle) {
   akapen.value = null;
   fixes.value = [];
   view.value = "review";
+  if (!scene.value) return;
+  runs.set(runKey(scene.value.id, attempt.value), { turns: t, style: s, akapen: null, fixes: [] });
+  push({ name: "review", sceneId: scene.value.id }, "practice");
 }
 
-function toKanpe(f: Pick<Mark, "quote" | "next">[]) {
+function setAkapen(a: Akapen) {
+  akapen.value = a;
+  const run =
+    scene.value && !isSample.value ? runs.get(runKey(scene.value.id, attempt.value)) : null;
+  if (run) run.akapen = a;
+}
+
+function toKanpe(f: Fix[]) {
   fixes.value = f;
   view.value = "kanpe";
+  if (!scene.value) return;
+  if (isSample.value) {
+    push({ name: "sample-kanpe" }, "review");
+    return;
+  }
+  const run = runs.get(runKey(scene.value.id, attempt.value));
+  if (run) run.fixes = f;
+  push({ name: "kanpe", sceneId: scene.value.id }, "review");
+}
+
+/** カンペから赤ペンに戻るボタン。赤ペンから来ていれば、履歴を1つ戻る */
+function backToReview() {
+  if ((history.state as HistState)?.from === "review") {
+    history.back();
+    return;
+  }
+  view.value = "review";
+  if (isSample.value) push({ name: "sample" }, "kanpe");
+  else if (scene.value) push({ name: "review", sceneId: scene.value.id }, "kanpe");
+}
+
+/** 予行演習から一覧に戻るボタン。一覧から来ていれば、履歴を1つ戻る（一覧の位置も戻る） */
+function backToList() {
+  if ((history.state as HistState)?.from === "scenes") history.back();
+  else home();
 }
 
 function home() {
-  if (location.pathname !== "/") history.replaceState(null, "", "/");
+  if (location.pathname !== "/") history.pushState(null, "", "/");
   shared.value = null;
   view.value = "scenes";
   if (!scenes.value.length) {
@@ -171,10 +332,11 @@ function home() {
       :scene="scene"
       :health="health"
       :previous="previous"
+      :key="`${scene.id}#${attempt}`"
       :attempt="attempt"
       @finish="finishPractice"
       @ended="prefetchAkapen"
-      @back="home"
+      @back="backToList"
     />
     <Review
       v-else-if="view === 'review' && scene"
@@ -186,7 +348,7 @@ function home() {
       :previous="previous"
       :attempt="attempt"
       :style-label="isSample ? '' : t(`style.${style}`)"
-      @update:akapen="akapen = $event"
+      @update:akapen="setAkapen"
       @kanpe="toKanpe"
       @retry="retry"
     />
@@ -197,7 +359,7 @@ function home() {
       :scene="scene"
       :fixes="fixes"
       :is-sample="isSample"
-      @back="view = 'review'"
+      @back="backToReview"
     />
   </main>
 
