@@ -6,6 +6,7 @@ import type { Kanpe, KanpeLang, Mark } from "../../shared/types.ts";
 import { api, type SceneWithCando } from "../lib/api.ts";
 import { SAMPLE_KANPE } from "../lib/sample.ts";
 import { defaultKanpeLang, t } from "../lib/i18n.ts";
+import { track } from "../lib/analytics.ts";
 import { shareKanpe } from "../lib/share.ts";
 import KanpeSheet from "./KanpeSheet.vue";
 import PublicInfo from "./PublicInfo.vue";
@@ -58,6 +59,7 @@ watch([kanpe, showQr], async ([k, show]) => {
   qrError.value = "";
   try {
     url.value = await shareKanpe({ title: props.scene.title, partner: partner.value, kanpe: k });
+    track("kanpe_share", { scene_id: props.scene.id, kanpe_lang: k.lang });
     qr.value = await QRCode.toDataURL(url.value, {
       errorCorrectionLevel: "M",
       margin: 1,

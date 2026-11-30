@@ -7,6 +7,7 @@ import Practice from "./components/Practice.vue";
 import Review from "./components/Review.vue";
 import SceneList from "./components/SceneList.vue";
 import { api, type Health, type SceneWithCando } from "./lib/api.ts";
+import { analyticsOn, startAnalytics, track } from "./lib/analytics.ts";
 import { SAMPLE_AKAPEN, SAMPLE_SCENE_ID, SAMPLE_TURNS } from "./lib/sample.ts";
 import { lang, sceneTr, setLang, t, UI_LANGS, type UiLang } from "./lib/i18n.ts";
 import { parseRoute, routePath, type Route } from "./lib/route.ts";
@@ -41,6 +42,7 @@ function prefetchAkapen(t: Turn[]) {
   if (!scene.value) return;
   const key = keyOf(t);
   if (prefetched.value?.key === key) return;
+  track("call_ended", { scene_id: scene.value.id, attempt: attempt.value });
   const promise = api
     .akapen(
       scene.value.id,
@@ -83,6 +85,8 @@ function restoreListScroll() {
 }
 
 function push(r: Route, from: View) {
+  // 履歴に積む前に、タブの名前をそろえる（計測は、積んだ瞬間のタブの名前をページの名前として読む）
+  syncTitle();
   const path = routePath(r);
   const state: HistState = { attempt: attempt.value, from };
   if (location.pathname === path) history.replaceState(state, "", path);
@@ -164,6 +168,7 @@ async function show(r: Route, state: HistState) {
 
 function onPopState(e: PopStateEvent) {
   void show(parseRoute(location.pathname), e.state as HistState);
+  syncTitle();
 }
 
 onMounted(async () => {
@@ -192,12 +197,15 @@ onMounted(async () => {
   // 場面や見本のパスを直接開いたとき
   const r = parseRoute(location.pathname);
   if (r.name !== "scenes") await show(r, history.state as HistState);
+  // 計測は、QR のカンペでないと分かり、開く画面とタブの名前が決まってから始める（lib/analytics.ts）
+  syncTitle();
+  if (first.name !== "live") startAnalytics();
 });
 onBeforeUnmount(() => window.removeEventListener("popstate", onPopState));
 
 // タブと履歴に、どの場面のどの画面かを出す
 const BASE_TITLE = document.title;
-watch([view, scene, isSample, lang], () => {
+function syncTitle() {
   const app = t("app.name");
   const step = { practice: "step.practice", review: "step.review", kanpe: "step.kanpe" } as const;
   if (view.value === "scenes") {
@@ -208,7 +216,8 @@ watch([view, scene, isSample, lang], () => {
   } else {
     document.title = app;
   }
-});
+}
+watch([view, scene, isSample, lang], syncTitle);
 
 function choose(s: SceneWithCando) {
   listScroll = window.scrollY;
@@ -216,6 +225,7 @@ function choose(s: SceneWithCando) {
   previousOf.delete(runKey(s.id, 1));
   openPractice(s, 1);
   push({ name: "practice", sceneId: s.id }, "scenes");
+  track("scene_select", { scene_id: s.id, channel: s.channel ?? "phone", ui_lang: lang.value });
 }
 
 /** 赤ペンを見た後、同じ場面をもう一度練習する。前回の赤ペンを持って行く */
@@ -227,12 +237,14 @@ function retry() {
   previousOf.set(key, akapen.value?.marks ?? []);
   openPractice(scene.value, n);
   push({ name: "practice", sceneId: scene.value.id }, "review");
+  track("practice_retry", { scene_id: scene.value.id, attempt: n });
 }
 
 function showSample() {
   listScroll = window.scrollY;
   openSample();
   push({ name: "sample" }, "scenes");
+  track("sample_open", { ui_lang: lang.value });
 }
 
 function finishPractice(t: Turn[], s: PartnerStyle) {
@@ -244,13 +256,26 @@ function finishPractice(t: Turn[], s: PartnerStyle) {
   if (!scene.value) return;
   runs.set(runKey(scene.value.id, attempt.value), { turns: t, style: s, akapen: null, fixes: [] });
   push({ name: "review", sceneId: scene.value.id }, "practice");
+  track("practice_finish", {
+    scene_id: scene.value.id,
+    attempt: attempt.value,
+    my_turns: t.filter((x) => x.speaker === "me").length,
+  });
 }
 
 function setAkapen(a: Akapen) {
   akapen.value = a;
   const run =
     scene.value && !isSample.value ? runs.get(runKey(scene.value.id, attempt.value)) : null;
-  if (run) run.akapen = a;
+  if (!run || !scene.value) return;
+  if (!run.akapen) {
+    track("review_shown", {
+      scene_id: scene.value.id,
+      attempt: attempt.value,
+      marks: a.marks.length,
+    });
+  }
+  run.akapen = a;
 }
 
 function toKanpe(f: Fix[]) {
@@ -259,11 +284,13 @@ function toKanpe(f: Fix[]) {
   if (!scene.value) return;
   if (isSample.value) {
     push({ name: "sample-kanpe" }, "review");
+    track("kanpe_open", { scene_id: scene.value.id, sample: true });
     return;
   }
   const run = runs.get(runKey(scene.value.id, attempt.value));
   if (run) run.fixes = f;
   push({ name: "kanpe", sceneId: scene.value.id }, "review");
+  track("kanpe_open", { scene_id: scene.value.id, sample: false, fixes: f.length });
 }
 
 /** カンペから赤ペンに戻るボタン。赤ペンから来ていれば、履歴を1つ戻る */
@@ -283,10 +310,16 @@ function backToList() {
   else home();
 }
 
+function pickLang(l: UiLang) {
+  setLang(l);
+  track("lang_change", { ui_lang: l });
+}
+
 function home() {
-  if (location.pathname !== "/") history.pushState(null, "", "/");
   shared.value = null;
   view.value = "scenes";
+  syncTitle();
+  if (location.pathname !== "/") history.pushState(null, "", "/");
   if (!scenes.value.length) {
     void Promise.all([api.scenes(), api.health()]).then(([s, h]) => {
       scenes.value = s;
@@ -312,7 +345,10 @@ function home() {
     </nav>
     <label class="langpick small">
       <span class="sr">{{ t("lang.label") }}</span>
-      <select :value="lang" @change="setLang(($event.target as HTMLSelectElement).value as UiLang)">
+      <select
+        :value="lang"
+        @change="pickLang(($event.target as HTMLSelectElement).value as UiLang)"
+      >
         <option v-for="(name, code) in UI_LANGS" :key="code" :value="code">{{ name }}</option>
       </select>
     </label>
@@ -365,6 +401,7 @@ function home() {
 
   <footer v-if="view !== 'live'" class="foot no-print">
     <p class="small muted">{{ t("footer.source") }}</p>
+    <p v-if="analyticsOn" class="small muted">{{ t("footer.analytics") }}</p>
   </footer>
 </template>
 
