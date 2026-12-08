@@ -18,7 +18,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ back: [] }>();
 
-const lang = ref<KanpeLang>(defaultKanpeLang.value);
+// 見本は、手で作った見本のカンペの言語で開き、待たずに出す（展示で「結果はこういうもの」とすぐ見せるため）
+const lang = ref<KanpeLang>(props.isSample ? SAMPLE_KANPE.lang : defaultKanpeLang.value);
 const kanpe = ref<Kanpe | null>(null);
 const loading = ref(false);
 const error = ref("");
@@ -27,8 +28,13 @@ const fromSample = ref(false);
 const partner = computed(() => props.scene.partnerRole.replace(/（.*$/, ""));
 
 async function make() {
-  loading.value = true;
   error.value = "";
+  if (props.isSample && lang.value === SAMPLE_KANPE.lang) {
+    kanpe.value = SAMPLE_KANPE;
+    fromSample.value = true;
+    return;
+  }
+  loading.value = true;
   fromSample.value = false;
   try {
     kanpe.value = await api.kanpe(props.scene.id, lang.value, props.fixes);
