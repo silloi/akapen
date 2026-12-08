@@ -18,8 +18,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ back: [] }>();
 
-// 見本は、手で作った見本のカンペの言語で開き、待たずに出す（展示で「結果はこういうもの」とすぐ見せるため）
-const lang = ref<KanpeLang>(props.isSample ? SAMPLE_KANPE.lang : defaultKanpeLang.value);
+// 画面で選んでいる言語で作る。見本で、手で作った見本のカンペと同じ言語（中文（简体））のときだけ、待たずにそれを出す
+const lang = ref<KanpeLang>(defaultKanpeLang.value);
 const kanpe = ref<Kanpe | null>(null);
 const loading = ref(false);
 const error = ref("");

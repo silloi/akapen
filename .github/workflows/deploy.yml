@@ -28,7 +28,10 @@ jobs:
         run: pnpm exec wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      # キーは手で実行したとき（workflow_dispatch）だけ入れ直す。push のたびに入れ直すと、
+      # Cloudflare のダッシュボードで入れ替えたキーが、GitHub に残っている古いキーに戻ってしまう（12/8 に起きた）
       - name: secrets
+        if: github.event_name == 'workflow_dispatch'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
